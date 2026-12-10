@@ -3,6 +3,8 @@
 Combines semantic similarity with time decay, access frequency, and quality score.
 """
 
+# hft25 修改了重排逻辑，同一次查询共用评分参数。
+
 import math
 import os
 import time
@@ -50,6 +52,18 @@ class RankedSearchWeights:
         ).normalized()
 
 
+def _ranking_context(
+    weights: Optional[RankedSearchWeights], now: Optional[float]
+) -> Tuple[RankedSearchWeights, float, float]:
+    w = (weights or RankedSearchWeights()).normalized()
+    ts_now = now or time.time()
+    try:
+        decay_window = float(os.environ.get("MEMORY_DECAY_WINDOW_DAYS", "0"))
+    except (TypeError, ValueError):
+        decay_window = 0.0
+    return w, ts_now, decay_window
+
+
 def compute_ranked_score(
     semantic_score: float,
     memory,
@@ -57,15 +71,18 @@ def compute_ranked_score(
     now: Optional[float] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """Compute final ranked score and signal breakdown."""
-    w = (weights or RankedSearchWeights()).normalized()
-    ts_now = now or time.time()
+    w, ts_now, decay_window = _ranking_context(weights, now)
+    return _score_candidate(semantic_score, memory, w, ts_now, decay_window)
 
+
+def _score_candidate(
+    semantic_score: float,
+    memory: Any,
+    w: RankedSearchWeights,
+    ts_now: float,
+    decay_window: float,
+) -> Tuple[float, Dict[str, Any]]:
     semantic = max(0.0, min(1.0, float(semantic_score)))
-
-    try:
-        decay_window = float(os.environ.get("MEMORY_DECAY_WINDOW_DAYS", "0"))
-    except (TypeError, ValueError):
-        decay_window = 0.0
     reference = memory.last_accessed_at or memory.created_at or ts_now
     days_since = max(0.0, (ts_now - reference) / 86400.0)
     if decay_window <= 0:
@@ -102,9 +119,16 @@ def apply_ranked_rerank(
     now: Optional[float] = None,
 ) -> List[Any]:
     """Rerank MemoryQueryResult candidates by multi-signal score."""
+    if not candidates:
+        return candidates
+
+    # 同批候选共用时钟、衰减窗口和归一化权重，避免候选之间出现评分基准漂移。
+    w, ts_now, decay_window = _ranking_context(weights, now)
     for result in candidates:
         semantic = result.relevance_score
-        final, breakdown = compute_ranked_score(semantic, result.memory, weights=weights, now=now)
+        final, breakdown = _score_candidate(
+            semantic, result.memory, w, ts_now, decay_window
+        )
         if result.debug_info is None:
             result.debug_info = {}
         result.debug_info.update(breakdown)

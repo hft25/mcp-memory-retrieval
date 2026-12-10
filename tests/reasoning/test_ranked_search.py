@@ -3,6 +3,8 @@
 Defines expected behavior for mode="ranked" in search_memories.
 """
 
+# hft25 添加了候选共用评分参数的回归测试。
+
 import math
 import pytest
 from unittest.mock import AsyncMock, MagicMock
@@ -134,6 +136,39 @@ class TestApplyRankedRerank:
         results = apply_ranked_rerank([r], now=now)
         assert results[0].debug_info is not None
         assert results[0].debug_info.get("ranked") is True
+
+
+def test_ranked_query_uses_one_scoring_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Identical candidates share a time and decay window and stay tied."""
+    from types import SimpleNamespace
+
+    from mcp_memory_service.reasoning import ranked_search
+
+    clock = MagicMock(side_effect=[86401.0, 172801.0])
+    read_config = MagicMock(side_effect=["1", "7"])
+    monkeypatch.setattr(ranked_search, "time", SimpleNamespace(time=clock))
+    monkeypatch.setattr(
+        ranked_search, "os", SimpleNamespace(environ=SimpleNamespace(get=read_config))
+    )
+    weights = ranked_search.RankedSearchWeights(0, 2, 0, 0)
+    normalize = MagicMock(wraps=weights.normalized)
+    monkeypatch.setattr(weights, "normalized", normalize)
+    memory = SimpleNamespace(
+        last_accessed_at=1.0, created_at=None, access_count=0, quality_score=0
+    )
+    first = SimpleNamespace(memory=memory, relevance_score=0.5, debug_info=None)
+    second = SimpleNamespace(memory=memory, relevance_score=0.5, debug_info=None)
+
+    results = ranked_search.apply_ranked_rerank([first, second], weights=weights)
+
+    assert results[0] is first
+    assert results[1] is second
+    assert first.relevance_score == second.relevance_score
+    assert first.relevance_score == pytest.approx(math.exp(-1))
+    assert first.debug_info == second.debug_info
+    clock.assert_called_once_with()
+    read_config.assert_called_once_with("MEMORY_DECAY_WINDOW_DAYS", "0")
+    normalize.assert_called_once_with()
 
 
 class TestRankedModeIntegration:
